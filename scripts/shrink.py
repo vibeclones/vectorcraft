@@ -11,20 +11,19 @@ import sys
 
 LIMIT = int(os.environ.get("SHRINK_OVER_MB", "95")) * 1048576
 
-LOADER = """<script>
-// A program file here is stored gzipped, because GitHub refuses files over 100 MB. It is unpacked as the app asks for it.
-(() => {
-  const packed = new Set(%s.map((name) => new URL(name, location.href).pathname));
-  const real = window.fetch;
-  window.fetch = (input, init) => {
-    const url = new URL(input instanceof Request ? input.url : input, location.href);
-    if (url.origin !== location.origin || !packed.has(url.pathname)) return real.call(window, input, init);
-    return real.call(window, url.pathname + '.gz', init).then((r) => (r.ok
+LOADER = """// A program file here is stored gzipped, because GitHub refuses files over 100 MB. It is unpacked as it is asked for.
+;(() => {
+  const packed = new Set(%s.map((name) => new URL(name, globalThis.location.href).pathname));
+  const real = globalThis.fetch;
+  globalThis.fetch = (input, init) => {
+    const url = new URL(input instanceof Request ? input.url : input, globalThis.location.href);
+    if (url.origin !== globalThis.location.origin || !packed.has(url.pathname)) return real.call(globalThis, input, init);
+    return real.call(globalThis, url.pathname + '.gz', init).then((r) => (r.ok
       ? new Response(r.body.pipeThrough(new DecompressionStream('gzip')), { headers: { 'Content-Type': 'application/wasm' } })
       : r));
   };
 })();
-</script>"""
+"""
 
 
 def sha256(data):
@@ -65,7 +64,7 @@ def main(folder):
         print(f"packed {name}: {len(data) / 1048576:.1f} MB -> {len(small) / 1048576:.1f} MB")
 
     # Pages that name a packed file get the unpacking step first, and lose their preload of the file that is gone.
-    pages = []
+    pages, reached = [], set()
     for page in (n for n in files if n.endswith(".html")):
         text = read(os.path.join(folder, page))
         here = [n for n in packed if os.path.basename(n) in text]
@@ -74,13 +73,31 @@ def main(folder):
         for name in here:
             text = re.sub(r'<link\b(?=[^>]*\brel="preload")[^>]*%s"[^>]*>' % re.escape(os.path.basename(name)), "", text)
         names = [os.path.relpath(n, os.path.dirname(page) or ".").replace(os.sep, "/") for n in here]
-        loader = LOADER % json.dumps(names)
+        loader = "<script>\n" + LOADER % json.dumps(names) + "</script>"
         head = re.search(r"<head\b[^>]*>", text)
         at = head.end() if head else 0
         write(os.path.join(folder, page), text[:at] + loader + text[at:])
         pages.append(page)
-    if not pages:
-        sys.exit("no page names the packed file, so nothing would unpack it")
+        reached.update(here)
+
+    # A background worker doesn't share the page's step. A worker script beside a packed file that names it (or checks
+    # for such a name) gets its own.
+    workers = []
+    for script in (n for n in files if n.endswith(".js") and "worker" in os.path.basename(n).lower()):
+        text = read(os.path.join(folder, script))
+        here = [n for n in packed if os.path.dirname(n) == os.path.dirname(script)
+                and (os.path.basename(n) in text or "_bg\\.wasm" in text)]
+        if not here:
+            continue
+        for page in (n for n in files if n.endswith(".html")):
+            tag = r"<(?:link|script)\b(?=[^>]*\bintegrity=)[^>]*%s" % re.escape(os.path.basename(script))
+            if re.search(tag, read(os.path.join(folder, page))):
+                sys.exit(f"{script}: the page pins its contents, so it can't be given the unpacking step")
+        write(os.path.join(folder, script), LOADER % json.dumps([os.path.basename(n) for n in here]) + text)
+        workers.append(script)
+        reached.update(here)
+    if set(packed) - reached:
+        sys.exit(f"nothing would unpack: {', '.join(sorted(set(packed) - reached))}")
     # Builds that carry a note of where they came from also say what was changed.
     note = os.path.join(folder, "SOURCE.txt")
     if os.path.exists(note):
@@ -95,14 +112,19 @@ def main(folder):
             continue
         text = read(path)
         changes = {name: (name + ".gz", sha256(data)) for name, data in packed.items()}
-        for page in pages:
-            with open(os.path.join(folder, page), "rb") as f:
-                changes[page] = (page, sha256(f.read()))
+        for changed in pages + workers:
+            with open(os.path.join(folder, changed), "rb") as f:
+                changes[changed] = (changed, sha256(f.read()))
         for old, (new, digest) in changes.items():
             text = re.sub(r'("file":\s*")%s("\s*,\s*"sha256":\s*")[0-9a-f]{64}"' % re.escape(old),
                           lambda m: f'{m[1]}{new}{m[2]}{digest}"', text)
         if any(re.search(r'"file":\s*"%s"' % re.escape(n), text) for n in packed):
             sys.exit(f"{listing} still lists a file that was packed")
+        # The offline worker lets a background worker's files through by name; the packed name has to pass too.
+        text = text.replace(r"_bg\.wasm)$/", r"_bg\.wasm(?:\.gz)?)$/")
+        # A new build number, so a browser that kept files under the old one fetches these.
+        number = r'(\bVERSION = ")([^"]+)(", FILES)' if listing == "sw.js" else r'("version":\s*")([^"]+)(")'
+        text = re.sub(number, lambda m: f"{m[1]}{m[2]}-packed{m[3]}", text, count=1)
         write(path, text)
 
 
