@@ -69,6 +69,11 @@ for tag in $tags; do
   if [ ! -f "$src/index.html" ]; then echo "$asset has no index.html, skipping"; bash scripts/skip.sh add "$ver" "Its browser build has no index.html, so it can't be opened."; rm -rf "$tmp"; continue; fi
   mkdir "v$ver"
   cp -a "$src/." "v$ver/"
+  # GitHub refuses files over 100 MB: keep an oversized program file compressed and have the page unpack it.
+  if ! python3 scripts/shrink.py "v$ver"; then
+    echo "::warning::$tag has a file too large to host"; rm -rf "v$ver" "$tmp"
+    bash scripts/skip.sh add "$ver" "A file in its browser build is too large for us to host."; continue
+  fi
   rm -rf "$tmp"
   bash scripts/skip.sh del "$ver"
   echo "Mirrored $tag"
