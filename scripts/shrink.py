@@ -105,7 +105,8 @@ def main(folder):
             f.write("Changed for hosting: GitHub refuses files over 100 MB, so the program file is stored compressed "
                     "(.wasm.gz) and a script added to index.html unpacks it.\n")
 
-    # An offline worker that keeps a list of files and their fingerprints (Solidcraft) has to be told what changed.
+    # An offline worker keeps a list of files to save, with their fingerprints (Solidcraft, and its build.json) or by
+    # name only (EffectCraft). It has to be told what changed: it gives up if a listed file is missing.
     for listing in ("sw.js", "build.json"):
         path = os.path.join(folder, listing)
         if not os.path.exists(path):
@@ -120,10 +121,20 @@ def main(folder):
                           lambda m: f'{m[1]}{new}{m[2]}{digest}"', text)
         if any(re.search(r'"file":\s*"%s"' % re.escape(n), text) for n in packed):
             sys.exit(f"{listing} still lists a file that was packed")
+        by_name = 0
+        if listing == "sw.js":
+            for name in packed:
+                text, found = re.subn(r"""(["'])((?:\./)?%s)\1""" % re.escape(name), r"\1\2.gz\1", text)
+                by_name += found
         # The offline worker lets a background worker's files through by name; the packed name has to pass too.
         text = text.replace(r"_bg\.wasm)$/", r"_bg\.wasm(?:\.gz)?)$/")
         # A new build number, so a browser that kept files under the old one fetches these.
-        number = r'(\bVERSION = ")([^"]+)(", FILES)' if listing == "sw.js" else r'("version":\s*")([^"]+)(")'
+        if listing == "build.json":
+            number = r'("version":\s*")([^"]+)(")'
+        elif by_name:
+            number = r'(\bVERSION = ")([^"]+)(")'
+        else:
+            number = r'(\bVERSION = ")([^"]+)(", FILES)'
         text = re.sub(number, lambda m: f"{m[1]}{m[2]}-packed{m[3]}", text, count=1)
         write(path, text)
 
